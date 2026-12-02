@@ -106,7 +106,7 @@ const mapDefense = (id: string, data: DocumentData): Defense => ({
 const mapParticipantSession = (id: string, data: DocumentData): ParticipantSession => ({
   id,
   team: typeof data.team === 'string' ? data.team as Team : null,
-  status: data.status === 'expired' ? 'expired' : 'active',
+  status: data.status === 'active' ? 'active' : 'expired',
   joinedAt: toMillis(data.joinedAt),
   lastSeenAt: toMillis(data.lastSeenAt),
   expiresAt: toMillis(data.expiresAt),
