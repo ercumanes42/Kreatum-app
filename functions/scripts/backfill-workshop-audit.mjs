@@ -13,7 +13,12 @@ const INDEXED_ACTIONS = new Set([
   'workshop.archived',
   'workshop.deleted',
   'workshop.restored',
+  'workshop.transitionCommitted',
+  'workshop.transitionCancelled',
+  'workshop.controlUpdated',
   'report.generated',
+  'report.artifacts_generated',
+  'report.editorial_updated',
   'report.published',
 ]);
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9_-]{3,128}$/;
@@ -101,6 +106,40 @@ const parseMaxEvents = (value) => {
   return value;
 };
 
+const formatTeamList = (value) => {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => cleanText(item, 40))
+      .filter(Boolean)
+      .join(', ');
+  }
+  if (typeof value === 'string') {
+    return value
+      .split(',')
+      .map((item) => cleanText(item, 40))
+      .filter(Boolean)
+      .join(', ');
+  }
+  return '';
+};
+
+const resolveMemberLookupUid = (actorId, metadata) => {
+  if (isSystemActor(actorId)) {
+    const requestedByUid = cleanText(metadata.requestedByUid, 128);
+    return isSafeDocumentSegment(requestedByUid) ? requestedByUid : null;
+  }
+  return isSafeDocumentSegment(actorId) ? actorId : null;
+};
+
+const resolveActorAttribution = (actorId, member) => {
+  const actorEmail = cleanText(member?.email, 254);
+  const actorName = `${cleanText(member?.firstName, 80)} ${cleanText(member?.lastName, 80)}`.trim();
+  if (isSystemActor(actorId) && !actorEmail && !actorName) {
+    return { actorEmail: '', actorName: 'Sistema' };
+  }
+  return { actorEmail, actorName };
+};
+
 const stateForAction = (action, metadata) => {
   if (action === 'workshop.created') return { previousState: null, newState: { status: 'active' } };
   if (action === 'workshop.resumed') return { previousState: { status: 'active' }, newState: { status: 'active' } };
@@ -128,8 +167,41 @@ const stateForAction = (action, metadata) => {
     previousState: { status: 'pendingDeletion' },
     newState: { status: cleanText(metadata.restoredStatus, 40) || 'archived' },
   };
+  if (action === 'workshop.transitionCommitted') {
+    const kind = cleanText(metadata.kind, 40);
+    if (kind === 'complete') {
+      return {
+        previousState: { status: 'active' },
+        newState: { status: 'completed' },
+      };
+    }
+    if (kind === 'phase') {
+      const previousPhase = cleanText(metadata.previousPhase, 80);
+      return {
+        previousState: previousPhase ? { phase: previousPhase } : null,
+        newState: { phase: cleanText(metadata.targetPhase, 80) },
+      };
+    }
+    return { previousState: null, newState: null };
+  }
+  if (action === 'workshop.transitionCancelled') return {
+    previousState: { status: 'active' },
+    newState: { status: 'active' },
+  };
+  if (action === 'workshop.controlUpdated') return {
+    previousState: null,
+    newState: { sublimarDefenseUnlocked: Boolean(metadata.sublimarDefenseUnlocked) },
+  };
   if (action === 'report.generated') return {
     previousState: null,
+    newState: { reportStatus: 'draft' },
+  };
+  if (action === 'report.artifacts_generated') return {
+    previousState: null,
+    newState: { reportStatus: 'draft' },
+  };
+  if (action === 'report.editorial_updated') return {
+    previousState: { reportStatus: 'draft' },
     newState: { reportStatus: 'draft' },
   };
   if (action === 'report.published') return {
@@ -137,6 +209,33 @@ const stateForAction = (action, metadata) => {
     newState: { reportStatus: 'published' },
   };
   return { previousState: null, newState: null };
+};
+
+const reasonForAction = (action, metadata) => {
+  if (action === 'workshop.transitionCommitted') {
+    const parts = [];
+    const overrideReason = cleanText(metadata.overrideReason);
+    const explicitReason = cleanText(metadata.reason);
+    const staleTeams = formatTeamList(metadata.staleDroppedTeams);
+    const pendingTeams = formatTeamList(metadata.pendingTeams);
+
+    if (overrideReason) {
+      parts.push(overrideReason);
+    } else if (explicitReason) {
+      parts.push(explicitReason);
+    } else if (metadata.override === true) {
+      parts.push(pendingTeams
+        ? `Transición forzada (equipos pendientes: ${pendingTeams})`
+        : 'Transición forzada');
+    }
+
+    if (staleTeams) {
+      parts.push(`Equipos desconectados omitidos: ${staleTeams}`);
+    }
+
+    return cleanText(parts.join(' · ')) || null;
+  }
+  return cleanText(metadata.reason) || null;
 };
 
 const stableValue = (value) => {
@@ -164,16 +263,17 @@ const expectedEvent = ({ workshopId, eventId, audit, member }) => {
     ? metadata.reportId
     : workshopId;
   const { previousState, newState } = stateForAction(action, metadata);
+  const { actorEmail, actorName } = resolveActorAttribution(actorId, member);
   return {
     action,
     actorId,
-    actorEmail: cleanText(member?.email, 254),
-    actorName: `${cleanText(member?.firstName, 80)} ${cleanText(member?.lastName, 80)}`.trim(),
+    actorEmail,
+    actorName,
     targetType,
     targetId,
     previousState,
     newState,
-    reason: cleanText(metadata.reason) || null,
+    reason: reasonForAction(action, metadata),
     createdAt: audit.createdAt,
     source: { workshopId, eventId },
     schemaVersion: 3,
@@ -283,16 +383,23 @@ const analyzeWorkshop = async (db, workshopSnapshot, options, analysis, organiza
       candidates.push({ source, audit, actorId });
     }
 
-    const actorIds = [...new Set(candidates
-      .filter((candidate) => !isSystemActor(candidate.actorId))
-      .map((candidate) => candidate.actorId))];
-    const memberSnapshots = await getAllOrEmpty(db, actorIds.map((actorId) => (
-      db.doc(`organizations/${organizationId}/members/${actorId}`)
+    const candidatesWithLookup = candidates.map((candidate) => {
+      const metadata = isRecord(candidate.audit.metadata) ? candidate.audit.metadata : {};
+      return {
+        ...candidate,
+        memberLookupUid: resolveMemberLookupUid(candidate.actorId, metadata),
+      };
+    });
+    const memberLookupIds = [...new Set(candidatesWithLookup
+      .map((candidate) => candidate.memberLookupUid)
+      .filter(Boolean))];
+    const memberSnapshots = await getAllOrEmpty(db, memberLookupIds.map((uid) => (
+      db.doc(`organizations/${organizationId}/members/${uid}`)
     )));
     const members = new Map(memberSnapshots.map((snapshot) => [snapshot.id, snapshot.data()]));
-    const tenantCandidates = candidates.filter((candidate) => {
+    const tenantCandidates = candidatesWithLookup.filter((candidate) => {
       if (isSystemActor(candidate.actorId)) return true;
-      const member = members.get(candidate.actorId);
+      const member = candidate.memberLookupUid ? members.get(candidate.memberLookupUid) : undefined;
       const validRole = member && ['owner', 'facilitator'].includes(String(member.role));
       const validStatus = member && ['active', 'disabled'].includes(String(member.status));
       if (validRole && validStatus) return true;
@@ -314,7 +421,7 @@ const analyzeWorkshop = async (db, workshopSnapshot, options, analysis, organiza
         workshopId,
         eventId: candidate.source.id,
         audit: candidate.audit,
-        member: members.get(candidate.actorId),
+        member: candidate.memberLookupUid ? members.get(candidate.memberLookupUid) : undefined,
       });
       const destination = destinationSnapshots[index];
       if (destination?.exists) {

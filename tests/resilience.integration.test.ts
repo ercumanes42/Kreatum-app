@@ -1009,3 +1009,250 @@ test('protects device leases and commits only server-confirmed team saves', {
     (error: { code?: string }) => error.code === 'functions/already-exists',
   );
 });
+
+test('recycles stale unassigned slots, handles idempotent ACKs, and commits when offline pending teams drop', {
+  timeout: resilienceTimeoutMs,
+}, async () => {
+  environment = await initializeTestEnvironment({ projectId });
+  const suffix = Date.now().toString(36);
+  const workshopId = 'transition-safety-' + suffix;
+  const orgId = 'transition-safety-org-' + suffix;
+  const roomCode = ('TSF' + suffix).slice(-10).toUpperCase();
+  const owner = createClient('tsf-owner-' + suffix);
+  const ownerCredential = await createUserWithEmailAndPassword(
+    owner.auth,
+    'tsf-' + suffix + '@gfs.es',
+    'Fixture-Password-123!',
+  );
+  const clients = Array.from({ length: 6 }, (_, index) => (
+    createClient('tsf-p-' + suffix + '-' + index)
+  ));
+  const credentials = await Promise.all(clients.map((client) => signInAnonymously(client.auth)));
+  const uids = credentials.map((credential) => credential.user.uid);
+
+  await environment.withSecurityRulesDisabled(async (context) => {
+    const firestore = context.firestore();
+    await setDoc(doc(firestore, 'organizations', orgId), {
+      status: 'active',
+      schemaVersion: 3,
+      commercial: { status: 'active', validFrom: Timestamp.fromMillis(1), validUntil: null },
+    });
+    await setDoc(doc(firestore, 'organizations', orgId, 'members', ownerCredential.user.uid), {
+      role: 'owner',
+      status: 'active',
+      schemaVersion: 3,
+    });
+    await setDoc(doc(firestore, 'workshops', workshopId), {
+      organizationId: orgId,
+      facilitatorUid: ownerCredential.user.uid,
+      roomCode,
+      status: 'active',
+      currentPhase: PHASES[0],
+      unlockedPhases: [PHASES[0]],
+      schemaVersion: 3,
+    });
+    await setDoc(doc(firestore, 'activeRoomCodes', roomCode), {
+      workshopId,
+      organizationId: orgId,
+    });
+  });
+
+  // 3 assigned teams + 1 unassigned device fill the 4 device slots.
+  const assignedTeams = ['Agua', 'Aire', 'Fuego'] as const;
+  for (let index = 0; index < assignedTeams.length; index += 1) {
+    await call(clients[index].functions, 'joinWorkshopByCode', {
+      roomCode,
+      idempotencyKey: key('join-assigned-' + index),
+    });
+    await call(clients[index].functions, 'selectTeam', {
+      workshopId,
+      team: assignedTeams[index],
+      idempotencyKey: key('select-assigned-' + index),
+    });
+  }
+  await call(clients[3].functions, 'joinWorkshopByCode', {
+    roomCode,
+    idempotencyKey: key('join-unassigned-3'),
+  });
+
+  // Active unassigned device (<60s) is protected.
+  await assert.rejects(
+    call(clients[4].functions, 'joinWorkshopByCode', {
+      roomCode,
+      idempotencyKey: key('join-blocked-4'),
+    }),
+    (error: { code?: string }) => error.code === 'functions/resource-exhausted',
+  );
+
+  // Stale unassigned device (>60s) is recycled and marked released.
+  await environment.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(
+      doc(context.firestore(), 'workshops', workshopId, 'participantSessions', uids[3]),
+      { lastSeenAt: Timestamp.fromMillis(Date.now() - 90_000) },
+    );
+  });
+  const recycledJoin = await call<any, JoinWorkshopOutput>(
+    clients[4].functions,
+    'joinWorkshopByCode',
+    { roomCode, idempotencyKey: key('join-recycled-4') },
+  );
+  assert.equal(recycledJoin.team, null);
+  await environment.withSecurityRulesDisabled(async (context) => {
+    const released = await getDoc(
+      doc(context.firestore(), 'workshops', workshopId, 'participantSessions', uids[3]),
+    );
+    assert.equal(released.data()?.status, 'released');
+    assert.equal(released.data()?.deviceSlot, undefined);
+  });
+
+  // Once all 4 teams are assigned, stale lastSeenAt NEVER causes slot recycling.
+  await call(clients[4].functions, 'selectTeam', {
+    workshopId,
+    team: 'Tierra',
+    idempotencyKey: key('select-tierra-4'),
+  });
+  await environment.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(
+      doc(context.firestore(), 'workshops', workshopId, 'participantSessions', uids[4]),
+      { lastSeenAt: Timestamp.fromMillis(Date.now() - 120_000) },
+    );
+  });
+  await assert.rejects(
+    call(clients[5].functions, 'joinWorkshopByCode', {
+      roomCode,
+      idempotencyKey: key('join-blocked-all-teams-5'),
+    }),
+    (error: { code?: string }) => error.code === 'functions/resource-exhausted',
+  );
+
+  // Idempotent ACK while requested and after committed.
+  await environment.withSecurityRulesDisabled(async (context) => {
+    const freshNow = Timestamp.fromMillis(Date.now());
+    await updateDoc(
+      doc(context.firestore(), 'workshops', workshopId, 'participantSessions', uids[4]),
+      { lastSeenAt: freshNow },
+    );
+  });
+  const firstTransition = await call<any, RequestWorkshopTransitionOutput>(
+    owner.functions,
+    'requestWorkshopTransition',
+    {
+      workshopId,
+      targetPhase: PHASES[1],
+      idempotencyKey: key('req-phase-1'),
+    },
+  );
+  assert.equal(firstTransition.requiredAcks, 4);
+  const ackFirst = await call<any, AckWorkshopTransitionOutput>(
+    clients[0].functions,
+    'acknowledgeWorkshopTransition',
+    {
+      workshopId,
+      transitionId: firstTransition.transitionId,
+      idempotencyKey: key('ack-agua-1'),
+    },
+  );
+  assert.equal(ackFirst.state, 'requested');
+  assert.equal(ackFirst.receivedAcks, 1);
+
+  const duplicateRequestedAck = await call<any, AckWorkshopTransitionOutput>(
+    clients[0].functions,
+    'acknowledgeWorkshopTransition',
+    {
+      workshopId,
+      transitionId: firstTransition.transitionId,
+      idempotencyKey: key('ack-agua-duplicate-requested'),
+    },
+  );
+  assert.equal(duplicateRequestedAck.state, 'requested');
+  assert.equal(duplicateRequestedAck.receivedAcks, 1);
+
+  for (const clientIndex of [1, 2, 4]) {
+    await call<any, AckWorkshopTransitionOutput>(
+      clients[clientIndex].functions,
+      'acknowledgeWorkshopTransition',
+      {
+        workshopId,
+        transitionId: firstTransition.transitionId,
+        idempotencyKey: key('ack-peer-' + clientIndex),
+      },
+    );
+  }
+  const lateCommittedAck = await call<any, AckWorkshopTransitionOutput>(
+    clients[0].functions,
+    'acknowledgeWorkshopTransition',
+    {
+      workshopId,
+      transitionId: firstTransition.transitionId,
+      idempotencyKey: key('ack-agua-after-committed'),
+    },
+  );
+  assert.equal(lateCommittedAck.state, 'committed');
+  assert.equal(lateCommittedAck.requiredAcks, 4);
+  assert.equal(lateCommittedAck.receivedAcks, 4);
+
+  // Stale-drop commit after 15s grace when missing team goes offline >60s.
+  const secondTransition = await call<any, RequestWorkshopTransitionOutput>(
+    owner.functions,
+    'requestWorkshopTransition',
+    {
+      workshopId,
+      targetPhase: PHASES[2],
+      idempotencyKey: key('req-phase-2'),
+    },
+  );
+  for (const clientIndex of [0, 1, 2]) {
+    await call(clients[clientIndex].functions, 'acknowledgeWorkshopTransition', {
+      workshopId,
+      transitionId: secondTransition.transitionId,
+      idempotencyKey: key('ack-p2-' + clientIndex),
+    });
+  }
+  await environment.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(
+      doc(context.firestore(), 'workshops', workshopId, 'participantSessions', uids[4]),
+      { lastSeenAt: Timestamp.fromMillis(Date.now() - 90_000) },
+    );
+  });
+  // Before 15s grace, commit without override still rejects.
+  await assert.rejects(
+    call(owner.functions, 'commitWorkshopTransition', {
+      workshopId,
+      transitionId: secondTransition.transitionId,
+      idempotencyKey: key('commit-before-grace'),
+    }),
+    (error: { code?: string }) => error.code === 'functions/failed-precondition',
+  );
+  // After 15s grace, commit without override succeeds and records staleDroppedTeams.
+  await environment.withSecurityRulesDisabled(async (context) => {
+    await updateDoc(doc(context.firestore(), 'workshops', workshopId), {
+      'transition.requestedAt': Timestamp.fromMillis(Date.now() - 20_000),
+    });
+  });
+  const staleDropCommit = await call<any, { state: string }>(
+    owner.functions,
+    'commitWorkshopTransition',
+    {
+      workshopId,
+      transitionId: secondTransition.transitionId,
+      idempotencyKey: key('commit-after-grace'),
+    },
+  );
+  assert.equal(staleDropCommit.state, 'committed');
+  await environment.withSecurityRulesDisabled(async (context) => {
+    const firestore = context.firestore();
+    const workshop = await getDoc(doc(firestore, 'workshops', workshopId));
+    assert.equal(workshop.data()?.currentPhase, PHASES[2]);
+    assert.deepEqual(workshop.data()?.transition?.staleDroppedTeams, ['Tierra']);
+    assert.equal(workshop.data()?.transition?.override, null);
+    const audit = await getDocs(collection(firestore, 'workshops', workshopId, 'auditEvents'));
+    assert.ok(audit.docs.some((event) => (
+      event.data().action === 'workshop.transitionCommitted'
+      && event.data().metadata?.transitionId === secondTransition.transitionId
+      && event.data().metadata?.override === false
+      && event.data().metadata?.staleDroppedTeams === 'Tierra'
+      && event.data().metadata?.previousPhase === PHASES[1]
+      && event.data().metadata?.requestedByUid === ownerCredential.user.uid
+    )));
+  });
+});

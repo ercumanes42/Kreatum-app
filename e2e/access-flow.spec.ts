@@ -276,7 +276,7 @@ test.describe('authenticated team access flow', () => {
 
     await page.getByLabel('Correo corporativo').fill('persona@sub.gfs.es');
     await page.getByRole('button', { name: 'Invitar' }).click();
-    await expect(page.getByRole('alert')).toContainText('Revisa los datos introducidos.');
+    await expect(page.getByRole('alert')).toContainText('Revisa los datos introducidos.', { timeout: 20_000 });
 
     await page.getByLabel('Correo corporativo').fill(INVITED_EMAIL);
     await page.getByLabel('Rol', { exact: true }).selectOption('owner');

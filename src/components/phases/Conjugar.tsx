@@ -1,4 +1,4 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { GameState, PHASES } from '../../types';
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/Card';
 import { Input } from '../ui/Input';
@@ -8,6 +8,9 @@ import { ArrowDown, X } from 'lucide-react';
 import { useGame } from '../../contexts/GameContext';
 import { useGameGlobal } from '../../hooks/useRealtime';
 import { PhaseHeader } from './PhaseHeader';
+import { reportClientError } from '../../lib/clientLogger';
+
+const SOLUTION_SYNC_DEBOUNCE_MS = 350;
 
 interface Props {
   state: GameState;
@@ -17,11 +20,128 @@ interface Props {
 export function Conjugar({ state, updateState }: Props) {
   const { saveSolution, gameId } = useGame();
   const [selectionError, setSelectionError] = useState('');
+  const [solutionSyncStatus, setSolutionSyncStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [solutionSyncError, setSolutionSyncError] = useState('');
   const { globalState } = useGameGlobal(gameId);
-  const isLocked = globalState?.currentPhase && PHASES.indexOf(globalState.currentPhase) > PHASES.indexOf('Conjugar');
+  const isLocked = Boolean(
+    globalState?.currentPhase && PHASES.indexOf(globalState.currentPhase) > PHASES.indexOf('Conjugar'),
+  );
+  const selectedSolution = state.selectedSolution ?? '';
+  const activeTeam = state.team;
+  const canSyncSolution = Boolean(
+    gameId
+    && activeTeam
+    && !isLocked
+    && (!globalState?.currentPhase || globalState.currentPhase === 'Conjugar'),
+  );
+  const transitionState = globalState?.transition?.state ?? '';
 
   // Refs for solution inputs to enable Enter→next focus
   const solutionRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const selectionErrorTimerRef = useRef<number | null>(null);
+  const saveSolutionRef = useRef(saveSolution);
+  const activeTeamRef = useRef(activeTeam);
+  const canSyncSolutionRef = useRef(canSyncSolution);
+  const hasEditedSolutionRef = useRef(false);
+  const lastSavedSolutionRef = useRef<string | null>(null);
+  const latestDesiredSolutionRef = useRef(selectedSolution);
+  const inFlightSaveRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    saveSolutionRef.current = saveSolution;
+    activeTeamRef.current = activeTeam;
+    canSyncSolutionRef.current = canSyncSolution;
+    latestDesiredSolutionRef.current = selectedSolution;
+  }, [activeTeam, canSyncSolution, saveSolution, selectedSolution]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (selectionErrorTimerRef.current !== null) {
+        window.clearTimeout(selectionErrorTimerRef.current);
+      }
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flushSolutionSync = useCallback(async () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (inFlightSaveRef.current || !canSyncSolutionRef.current || !activeTeamRef.current) return;
+    if (!hasEditedSolutionRef.current && latestDesiredSolutionRef.current.trim() === '') return;
+    if (lastSavedSolutionRef.current === latestDesiredSolutionRef.current) return;
+
+    inFlightSaveRef.current = true;
+    try {
+      while (
+        mountedRef.current
+        && canSyncSolutionRef.current
+        && activeTeamRef.current
+        && lastSavedSolutionRef.current !== latestDesiredSolutionRef.current
+      ) {
+        const valueToSave = latestDesiredSolutionRef.current;
+        const targetTeam = activeTeamRef.current;
+        setSolutionSyncStatus('saving');
+        setSolutionSyncError('');
+        try {
+          await saveSolutionRef.current(targetTeam, valueToSave);
+          lastSavedSolutionRef.current = valueToSave;
+          if (mountedRef.current && latestDesiredSolutionRef.current === valueToSave) {
+            setSolutionSyncStatus('saved');
+          }
+        } catch (error) {
+          reportClientError('Error syncing Conjugar selected solution', error);
+          if (mountedRef.current) {
+            setSolutionSyncStatus('error');
+            setSolutionSyncError('No se pudo guardar la solución definitiva para la siguiente fase.');
+          }
+          break;
+        }
+      }
+    } finally {
+      inFlightSaveRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!canSyncSolution) return undefined;
+    if (!hasEditedSolutionRef.current && selectedSolution.trim() === '') return undefined;
+    if (lastSavedSolutionRef.current === selectedSolution) return undefined;
+
+    setSolutionSyncStatus('saving');
+    setSolutionSyncError('');
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      void flushSolutionSync();
+    }, SOLUTION_SYNC_DEBOUNCE_MS);
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, [canSyncSolution, flushSolutionSync, selectedSolution]);
+
+  useEffect(() => {
+    if (transitionState === 'requested' && canSyncSolution) {
+      void flushSolutionSync();
+    }
+  }, [canSyncSolution, flushSolutionSync, transitionState]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      if (canSyncSolutionRef.current) void flushSolutionSync();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [flushSolutionSync]);
   
   const handleSolutionChange = (index: number, value: string) => {
     const newSolutions = [...state.solutions];
@@ -61,7 +181,10 @@ export function Conjugar({ state, updateState }: Props) {
       updateState({ top3Solutions: newTop3 });
     } else {
       setSelectionError('Ya has elegido 3 soluciones. Borra una para poder seleccionar otra.');
-      setTimeout(() => setSelectionError(''), 4000);
+      if (selectionErrorTimerRef.current !== null) {
+        window.clearTimeout(selectionErrorTimerRef.current);
+      }
+      selectionErrorTimerRef.current = window.setTimeout(() => setSelectionError(''), 4000);
     }
   };
 
@@ -193,22 +316,50 @@ export function Conjugar({ state, updateState }: Props) {
             </div>
 
             <div className="pt-8 border-t border-black/10 dark:border-white/10 mt-auto">
-              <label className="block text-[10px] uppercase tracking-[0.2em] text-kreatum-turquoise font-black mb-4">
-                Solución Definitiva (Aprobada por el Alquimista)
-              </label>
-              <Input 
-                value={state.selectedSolution}
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="conjugar-selected-solution"
+                  className="block text-[10px] uppercase tracking-[0.2em] text-kreatum-turquoise font-black"
+                >
+                  Solución Definitiva (Aprobada por el Alquimista)
+                </label>
+                {solutionSyncStatus === 'saving' && (
+                  <span className="text-xs font-semibold text-kreatum-purple" role="status">
+                    Guardando solución…
+                  </span>
+                )}
+                {solutionSyncStatus === 'saved' && selectedSolution.trim() !== '' && (
+                  <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400" role="status">
+                    ✓ Guardada para Sublimar
+                  </span>
+                )}
+              </div>
+              <Input
+                id="conjugar-selected-solution"
+                value={selectedSolution}
                 onChange={(e) => {
                   const val = e.target.value;
+                  hasEditedSolutionRef.current = true;
                   updateState({ selectedSolution: val });
-                  if (state.team) {
-                    saveSolution(state.team, val);
-                  }
                 }}
                 placeholder="Escribe la solución a desarrollar..."
                 disabled={isLocked}
                 className="border-kreatum-turquoise/40 dark:border-kreatum-turquoise/50 focus:ring-kreatum-turquoise bg-kreatum-turquoise/5 dark:bg-kreatum-turquoise/10"
               />
+              {solutionSyncStatus === 'error' && solutionSyncError && (
+                <div className="mt-3 flex flex-col gap-2 rounded-xl border border-red-500/25 bg-red-500/10 p-3 text-xs font-semibold text-red-700 dark:text-red-300 sm:flex-row sm:items-center sm:justify-between" role="alert">
+                  <span>{solutionSyncError}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="min-h-11 shrink-0 border-red-500/30 text-red-700 hover:bg-red-500/10 dark:text-red-300"
+                    onClick={() => void flushSolutionSync()}
+                  >
+                    Reintentar guardado
+                  </Button>
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>

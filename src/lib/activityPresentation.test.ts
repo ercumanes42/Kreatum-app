@@ -73,6 +73,27 @@ describe('admin activity presentation', () => {
       formatAuditState({ status: 'pending', role: 'facilitator' }),
       'Estado: Pendiente · Rol: Facilitador',
     );
+    assert.equal(formatAuditState({ phase: 'Sublimar' }), 'Fase: Sublimar');
+    assert.equal(formatAuditState({ reportStatus: 'draft' }), 'Estado del informe: Borrador');
+    assert.equal(formatAuditState({ reportStatus: 'published' }), 'Estado del informe: Publicado');
+    assert.equal(formatAuditState({ sublimarDefenseUnlocked: true }), 'Defensa desbloqueada: Sí');
+    assert.equal(formatAuditState({ sublimarDefenseUnlocked: false }), 'Defensa desbloqueada: No');
+    assert.equal(formatAuditState({ status: 'pendingDeletion' }), 'Estado: En papelera');
+    assert.equal(formatAuditState({ status: null }), 'Estado: —');
+    assert.equal(formatAuditState({}), '—');
+    assert.equal(formatAuditState(null), '—');
+  });
+
+  it('renders Spanish labels for indexed transition, control and report actions and system actors', () => {
+    assert.equal(formatAdminActivityAction('workshop.transitionCommitted'), 'Cambio de fase confirmado');
+    assert.equal(formatAdminActivityAction('workshop.transitionCancelled'), 'Cambio de fase cancelado');
+    assert.equal(formatAdminActivityAction('workshop.controlUpdated'), 'Control de partida actualizado');
+    assert.equal(formatAdminActivityAction('report.artifacts_generated'), 'Archivos de informe generados');
+    assert.equal(formatAdminActivityAction('report.editorial_updated'), 'Edición del informe actualizada');
+    assert.equal(auditActorLabel(activity('sys-fallback', 'workshop.transitionCommitted', {
+      actorName: 'Sistema',
+      actorEmail: '',
+    })), 'Sistema');
   });
 
   it('detects equivalent state transitions regardless of key order', () => {

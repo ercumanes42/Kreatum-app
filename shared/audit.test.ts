@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AuditEventSummary } from './contracts.js';
 import {
+  AUDIT_ACTION_LABELS,
   auditEventMatchesFilters,
   buildOrganizationAuditOverview,
 } from './audit.js';
@@ -89,4 +90,32 @@ test('applies filters to metrics without removing available facets', () => {
   assert.equal(overview.metrics.workshopsAffected, 1);
   assert.equal(overview.actions.length, 2);
   assert.equal(overview.truncated, true);
+});
+
+test('exposes Spanish labels and search matching for safe transitions, control and report actions', () => {
+  const cases: Array<{ action: string; targetType: AuditEventSummary['targetType']; query: string }> = [
+    { action: 'workshop.transitionCommitted', targetType: 'workshop', query: 'cambio de fase confirmado' },
+    { action: 'workshop.transitionCancelled', targetType: 'workshop', query: 'cambio de fase cancelado' },
+    { action: 'workshop.controlUpdated', targetType: 'workshop', query: 'control de partida' },
+    { action: 'report.artifacts_generated', targetType: 'report', query: 'archivos de informe' },
+    { action: 'report.editorial_updated', targetType: 'report', query: 'edicion del informe' },
+  ];
+
+  for (const { action, targetType, query } of cases) {
+    const label = AUDIT_ACTION_LABELS[action];
+    assert.ok(label, `Missing label for ${action}`);
+    assert.doesNotMatch(label, /[._]/, action);
+    const item = event(action, {
+      action,
+      targetType,
+      targetId: targetType === 'report' ? 'report-1' : 'workshop-1',
+      reason: action === 'workshop.transitionCommitted'
+        ? 'Equipos desconectados omitidos: Tierra, Agua'
+        : null,
+    });
+    assert.equal(auditEventMatchesFilters(item, { search: query }), true, action);
+    if (action === 'workshop.transitionCommitted') {
+      assert.equal(auditEventMatchesFilters(item, { search: 'equipos desconectados omitidos' }), true);
+    }
+  }
 });

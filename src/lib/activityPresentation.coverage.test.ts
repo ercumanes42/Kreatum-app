@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import type { AuditEventSummary } from '../../shared/contracts';
 import {
   formatAdminActivityAction,
+  formatAuditState,
   groupConsecutiveAdminActivity,
 } from './activityPresentation';
 
@@ -69,5 +70,27 @@ describe('admin activity action coverage', () => {
     assert.deepEqual(groups.map((group) => group.items.map((item) => item.id)), [
       ['legacy', 'current'],
     ]);
+  });
+
+  it('formats all indexed workshop and report audit states without raw English keys', () => {
+    const samples: Array<NonNullable<AuditEventSummary['newState']>> = [
+      { phase: 'Calcinar' },
+      { status: 'active' },
+      { status: 'completed' },
+      { status: 'archived' },
+      { status: 'pendingDeletion' },
+      { sublimarDefenseUnlocked: true },
+      { sublimarDefenseUnlocked: false },
+      { reportStatus: 'draft' },
+      { reportStatus: 'published' },
+    ];
+    for (const sample of samples) {
+      const rendered = formatAuditState(sample);
+      assert.doesNotMatch(
+        rendered,
+        /\b(?:phase|reportStatus|sublimarDefenseUnlocked|pendingDeletion|draft|published|true|false)\b/,
+        rendered,
+      );
+    }
   });
 });

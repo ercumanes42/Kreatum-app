@@ -33,8 +33,12 @@ import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { isPhaseChangeAllowed, type OrganizationRole } from '../../../shared/contracts';
 import { createIdempotencyKey, workshopApi } from '../../lib/workshopApi';
 import {
+  formatRemainingSeconds,
+  getPendingTransitionTeams,
   getWorkshopTransitionProgress,
+  isTransitionTeamOffline,
   requestWorkshopFinalization,
+  shouldAutoCommitAfterOfflineDrop,
 } from '../../lib/workshopTransition';
 // Fixed color mapping to avoid dynamic Tailwind class issues
 const TEAM_BAR_COLORS: Record<Team, string> = {
@@ -77,14 +81,17 @@ export function AlchemistPanel({ gameId, organizationId, role, verifiedGfsIdenti
   const [releaseSession, setReleaseSession] = useState<{ team: Team; participantId: string } | null>(null);
   const [releaseReason, setReleaseReason] = useState('');
   const [isReleasing, setIsReleasing] = useState(false);
+  const [releasingUnassignedId, setReleasingUnassignedId] = useState<string | null>(null);
   const [pendingPhase, setPendingPhase] = useState<Phase | null>(null);
   const [actionError, setActionError] = useState('');
   const [elapsedMs, setElapsedMs] = useState(0);
   const [currentTimestamp, setCurrentTimestamp] = useState(() => Date.now());
+  const [transitionClock, setTransitionClock] = useState(() => Date.now());
   const [transitionAction, setTransitionAction] = useState(false);
   const [showOverride, setShowOverride] = useState(false);
   const [overrideReason, setOverrideReason] = useState('');
   const commitInFlightRef = useRef<string | null>(null);
+  const lastOfflineAutoCommitAttemptRef = useRef<{ transitionId: string; at: number } | null>(null);
   const actionInFlightRef = useRef(false);
 
   useEffect(() => {
@@ -122,15 +129,139 @@ export function AlchemistPanel({ gameId, organizationId, role, verifiedGfsIdenti
   const activeTransition = globalState.transition?.state === 'requested'
     ? globalState.transition
     : null;
+  const activeTransitionId = activeTransition?.id ?? '';
+  const transitionNow = activeTransition ? Math.max(currentTimestamp, transitionClock) : currentTimestamp;
   const transitionProgress = getWorkshopTransitionProgress(
     activeTransition,
-    currentTimestamp,
+    transitionNow,
   );
   const requiredAckCount = transitionProgress.required;
   const receivedAckCount = transitionProgress.received;
   const pendingAckCount = transitionProgress.pending;
   const transitionExpired = transitionProgress.expired;
   const transitionBlocking = Boolean(activeTransition && !transitionExpired);
+  const pendingTransitionTeams = getPendingTransitionTeams(activeTransition);
+  const remainingTransitionTime = activeTransition
+    ? formatRemainingSeconds(activeTransition.expiresAt, transitionNow)
+    : '00:00';
+  const autoCommitOfflineReady = shouldAutoCommitAfterOfflineDrop(
+    activeTransition,
+    participantSessions,
+    transitionNow,
+  );
+  const unassignedSessions = isV2DataModel
+    ? participantSessions.filter((session) => (
+      !session.team
+      && session.status === 'active'
+      && (!currentTimestamp || session.expiresAt > currentTimestamp)
+    ))
+    : [];
+
+  useEffect(() => {
+    if (!activeTransitionId) {
+      commitInFlightRef.current = null;
+      lastOfflineAutoCommitAttemptRef.current = null;
+      return undefined;
+    }
+
+    setTransitionClock(Date.now());
+    const intervalId = window.setInterval(() => {
+      setTransitionClock(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(intervalId);
+  }, [activeTransitionId]);
+
+  useEffect(() => {
+    if (!activeTransitionId || !autoCommitOfflineReady) return;
+    if (actionInFlightRef.current || commitInFlightRef.current === activeTransitionId) return;
+    const now = Date.now();
+    const lastAttempt = lastOfflineAutoCommitAttemptRef.current;
+    if (
+      lastAttempt
+      && lastAttempt.transitionId === activeTransitionId
+      && (now - lastAttempt.at) < 10_000
+    ) {
+      return;
+    }
+
+    lastOfflineAutoCommitAttemptRef.current = { transitionId: activeTransitionId, at: now };
+    commitInFlightRef.current = activeTransitionId;
+    actionInFlightRef.current = true;
+    setTransitionAction(true);
+    setActionError('');
+    workshopApi.commitWorkshopTransition({
+      workshopId: gameId,
+      transitionId: activeTransitionId,
+      idempotencyKey: createIdempotencyKey('commitWorkshopTransition'),
+    }).catch((error: unknown) => {
+      commitInFlightRef.current = null;
+      setActionError(getUserFacingError(error, 'No se pudo completar el cambio automático tras desconexión.'));
+    }).finally(() => {
+      actionInFlightRef.current = false;
+      setTransitionAction(false);
+    });
+  }, [activeTransitionId, autoCommitOfflineReady, gameId, transitionClock]);
+
+  const retryExpiredTransition = async () => {
+    if (!activeTransition || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    setTransitionAction(true);
+    setActionError('');
+    try {
+      if (activeTransition.complete) {
+        await requestWorkshopFinalization(
+          gameId,
+          activeTransition,
+          workshopApi,
+          createIdempotencyKey,
+        );
+      } else if (activeTransition.targetPhase) {
+        try {
+          await workshopApi.cancelWorkshopTransition({
+            workshopId: gameId,
+            transitionId: activeTransition.id,
+            reason: 'Reintento tras espera agotada desde el Control Room',
+            idempotencyKey: createIdempotencyKey('cancelWorkshopTransition'),
+          });
+        } catch (cancelError: unknown) {
+          const code = cancelError && typeof cancelError === 'object' && 'code' in cancelError
+            ? String(cancelError.code)
+            : '';
+          if (code !== 'failed-precondition' && code !== 'functions/failed-precondition') {
+            throw cancelError;
+          }
+        }
+        await workshopApi.requestWorkshopTransition({
+          workshopId: gameId,
+          targetPhase: activeTransition.targetPhase,
+          idempotencyKey: createIdempotencyKey('requestWorkshopTransition'),
+        });
+      }
+    } catch (error: unknown) {
+      setActionError(getUserFacingError(error, 'No se pudo reintentar el cierre. Inténtalo de nuevo.'));
+    } finally {
+      actionInFlightRef.current = false;
+      setTransitionAction(false);
+    }
+  };
+
+  const handleReleaseUnassignedSession = async (participantId: string) => {
+    if (releasingUnassignedId || isReleasing || transitionAction) return;
+    setReleasingUnassignedId(participantId);
+    setActionError('');
+    try {
+      await workshopApi.releaseParticipantSession({
+        workshopId: gameId,
+        participantId,
+        reason: 'Liberado desde Control Room por estar sin equipo',
+        idempotencyKey: createIdempotencyKey('releaseParticipantSession'),
+      });
+    } catch (error: unknown) {
+      setActionError(getUserFacingError(error, 'No se pudo liberar el hueco del dispositivo.'));
+    } finally {
+      setReleasingUnassignedId(null);
+    }
+  };
 
   const requestTransition = async (options: { targetPhase?: Phase; complete?: boolean }) => {
     if (actionInFlightRef.current || transitionBlocking) return;
@@ -480,10 +611,42 @@ export function AlchemistPanel({ gameId, organizationId, role, verifiedGfsIdenti
                     ? 'Finalizando la partida'
                     : 'Preparando ' + (activeTransition.targetPhase || 'la siguiente fase')}
                   {' · '}{receivedAckCount}/{requiredAckCount} equipos guardados
+                  {!transitionExpired && (
+                    <>
+                      {' · '}
+                      <span className="font-mono font-semibold text-kreatum-dark dark:text-white">
+                        Tiempo restante: {remainingTransitionTime}
+                      </span>
+                    </>
+                  )}
                 </p>
+                {pendingTransitionTeams.length > 0 && (
+                  <p className="mt-2 text-sm font-semibold text-kreatum-dark dark:text-white/85">
+                    Esperando a:{' '}
+                    {pendingTransitionTeams.map((teamName, index) => {
+                      const offline = isTransitionTeamOffline(teamName, participantSessions, transitionNow);
+                      return (
+                        <span key={teamName}>
+                          {index > 0 ? ', ' : ''}
+                          {teamName}
+                          {offline && (
+                            <span className="ml-1 text-xs font-bold text-amber-700 dark:text-amber-300">
+                              (sin señal &gt;60s)
+                            </span>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </p>
+                )}
+                {autoCommitOfflineReady && !transitionExpired && (
+                  <p className="mt-2 max-w-2xl text-xs font-semibold text-kreatum-purple dark:text-purple-300" role="status">
+                    Equipo desconectado detectado: completando el cambio automáticamente…
+                  </p>
+                )}
                 {transitionExpired && (
                   <p className="mt-2 max-w-2xl text-sm font-semibold text-amber-700 dark:text-amber-300">
-                    Los datos guardados se conservan. Cancela la espera para reintentar, finaliza la partida o fuerza el cambio con un motivo auditado.
+                    Los datos guardados se conservan. Reintenta el cierre ahora, cancela la espera o fuerza el cambio con un motivo auditado.
                   </p>
                 )}
               </div>
@@ -501,6 +664,19 @@ export function AlchemistPanel({ gameId, organizationId, role, verifiedGfsIdenti
               <Button variant="outline" className="min-h-11" onClick={cancelTransition} disabled={transitionAction}>
                 {transitionExpired ? 'Cancelar espera' : 'Cancelar cambio'}
               </Button>
+              {transitionExpired && (
+                <Button
+                  className="min-h-11 bg-kreatum-purple text-white hover:bg-kreatum-purple-dark"
+                  onClick={() => void retryExpiredTransition()}
+                  disabled={transitionAction}
+                >
+                  {transitionAction
+                    ? 'Reintentando…'
+                    : activeTransition.complete
+                      ? 'Reintentar cierre ahora'
+                      : 'Reintentar cambio ahora'}
+                </Button>
+              )}
               {pendingAckCount === 0 && !transitionExpired && (
                 <Button className='min-h-11 bg-kreatum-purple text-white hover:bg-kreatum-purple-dark' onClick={() => commitTransition()} disabled={transitionAction}>
                   {transitionAction ? 'Aplicando…' : 'Aplicar cambio'}
@@ -517,7 +693,7 @@ export function AlchemistPanel({ gameId, organizationId, role, verifiedGfsIdenti
                 </Button>
               )}
             </div>
-            {showOverride && pendingAckCount > 0 && (
+            {showOverride && (pendingAckCount > 0 || transitionExpired) && (
               <div className="mt-4 rounded-xl border border-amber-500/25 bg-amber-500/10 p-4">
                 <label htmlFor="transition-override-reason" className="text-sm font-bold text-amber-800 dark:text-amber-300">
                   Motivo obligatorio
@@ -691,6 +867,71 @@ export function AlchemistPanel({ gameId, organizationId, role, verifiedGfsIdenti
                  </span>
               </div>
             </div>
+
+            {unassignedSessions.length > 0 && globalState.status !== 'completed' && (
+              <section
+                className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4"
+                aria-labelledby="unassigned-devices-title"
+                role="status"
+              >
+                <div className="flex flex-col gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                      <Monitor className="h-5 w-5" aria-hidden="true" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 id="unassigned-devices-title" className="text-sm font-extrabold text-amber-900 dark:text-amber-200">
+                        {unassignedSessions.length === 1
+                          ? '1 dispositivo conectado sin equipo ocupando hueco'
+                          : `${unassignedSessions.length} dispositivos conectados sin equipo ocupando huecos`}
+                      </h3>
+                      <p className="mt-0.5 text-xs font-medium text-amber-800/80 dark:text-amber-200/75">
+                        Está en la sala de selección sin elegir equipo. Si otro equipo no puede entrar por límite de 4 dispositivos, libera el hueco.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    {unassignedSessions.map((session) => {
+                      const sessionOnline = Boolean(
+                        currentTimestamp && session.lastSeenAt > 0 && currentTimestamp - session.lastSeenAt < 60_000,
+                      );
+                      const isReleasingThis = releasingUnassignedId === session.id;
+                      return (
+                        <div
+                          key={session.id}
+                          className="flex flex-col gap-2 rounded-xl border border-amber-500/20 bg-white/80 px-3.5 py-2.5 dark:bg-black/20 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-mono font-bold text-kreatum-dark dark:text-white">
+                              Dispositivo {getDeviceCode(session.id)}
+                            </span>
+                            <span className={cn(
+                              'rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold',
+                              sessionOnline
+                                ? 'bg-green-500/10 text-green-700 dark:text-green-400'
+                                : 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
+                            )}>
+                              {sessionOnline ? 'en línea' : 'sin señal'}
+                            </span>
+                          </div>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="min-h-11 border-amber-600/35 px-3 text-xs font-bold text-amber-800 hover:bg-amber-500/15 dark:text-amber-200"
+                            onClick={() => void handleReleaseUnassignedSession(session.id)}
+                            disabled={Boolean(releasingUnassignedId) || isReleasing || transitionAction}
+                            aria-label={`Liberar hueco del dispositivo ${getDeviceCode(session.id)}`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            {isReleasingThis ? 'Liberando…' : 'Liberar hueco'}
+                          </Button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </section>
+            )}
 
             <div className="grid grid-cols-1 gap-6 2xl:grid-cols-2">
               {TEAM_NAMES.map((teamId) => {

@@ -111,7 +111,13 @@ import { revalidateOrganizationOwnerInTransaction } from './security/organizatio
 import { RUNTIME_SERVICE_ACCOUNT } from './runtimeOptions.js';
 import {
   classifyRequestedTransition,
+  filterStillPresentPendingTeams,
+  findReusableDeviceSlotIndex,
   selectRequiredTransitionTeams,
+  type DeviceSlotRecord,
+  type DeviceSlotSessionRecord,
+  type TransitionParticipantSession,
+  type TransitionTeamLease,
 } from './workshopTransitionSafety.js';
 export {
   acceptInvitation,
@@ -217,6 +223,7 @@ interface WorkshopRecord {
     acknowledgedTeams?: unknown;
     requestedAt?: unknown;
     deadline?: unknown;
+    requestedByUid?: unknown;
     requestedByHash?: unknown;
     override?: unknown;
   };
@@ -809,19 +816,64 @@ export const joinWorkshopByCode = callable<JoinWorkshopInput, JoinWorkshopOutput
       }
       assertOrganizationOperational(organizationSnapshot);
 
+      const nowMs = Date.now();
       const existingSlot = sessionSnapshot.data()?.deviceSlot;
-      const reusableSlotIndex = typeof existingSlot === 'number'
-        && existingSlot >= 0
-        && existingSlot < MAX_PARTICIPANT_DEVICES
-        && slotSnapshots[existingSlot]?.data()?.participantId === auth.uid
-        ? existingSlot
-        : slotSnapshots.findIndex((slot) => {
-          const expiresAt = slot.data()?.expiresAt;
-          return !slot.exists
-            || slot.data()?.participantId === auth.uid
-            || !(expiresAt instanceof Timestamp)
-            || expiresAt.toMillis() <= Date.now();
+      const slotRecords: DeviceSlotRecord[] = slotSnapshots.map((slot) => {
+        const participantId = slot.data()?.participantId;
+        const expiresAt = slot.data()?.expiresAt;
+        return {
+          exists: slot.exists,
+          participantId: typeof participantId === 'string' ? participantId : null,
+          expiresAtMs: expiresAt instanceof Timestamp ? expiresAt.toMillis() : null,
+        };
+      });
+      let reusableSlotIndex = findReusableDeviceSlotIndex({
+        uid: auth.uid,
+        existingSlotIndex: existingSlot,
+        slots: slotRecords,
+        nowMs,
+      });
+      let recycledPreviousSessionRef: DocumentReference<DocumentData> | null = null;
+      if (reusableSlotIndex < 0) {
+        const slotOwnerIds = Array.from(new Set(
+          slotRecords
+            .map((slot) => slot.participantId)
+            .filter((ownerId): ownerId is string => typeof ownerId === 'string' && ownerId.length > 0),
+        ));
+        const ownerSessionSnapshots = await Promise.all(
+          slotOwnerIds.map((ownerId) => transaction.get(
+            workshopRef.collection('participantSessions').doc(ownerId),
+          )),
+        );
+        const ownerSessions: DeviceSlotSessionRecord[] = ownerSessionSnapshots
+          .filter((snapshot) => snapshot.exists)
+          .map((snapshot) => {
+            const lastSeenAt = snapshot.data()?.lastSeenAt;
+            return {
+              id: snapshot.id,
+              team: snapshot.data()?.team,
+              lastSeenAtMs: lastSeenAt instanceof Timestamp ? lastSeenAt.toMillis() : null,
+            };
+          });
+        reusableSlotIndex = findReusableDeviceSlotIndex({
+          uid: auth.uid,
+          existingSlotIndex: existingSlot,
+          slots: slotRecords,
+          sessions: ownerSessions,
+          nowMs,
         });
+        if (reusableSlotIndex >= 0) {
+          const previousOwnerId = slotRecords[reusableSlotIndex]?.participantId;
+          if (previousOwnerId && previousOwnerId !== auth.uid) {
+            const previousOwnerSnapshot = ownerSessionSnapshots.find(
+              (snapshot) => snapshot.id === previousOwnerId,
+            );
+            if (previousOwnerSnapshot?.exists) {
+              recycledPreviousSessionRef = previousOwnerSnapshot.ref;
+            }
+          }
+        }
+      }
       if (reusableSlotIndex < 0) {
         throw new HttpsError('resource-exhausted', 'La partida ya tiene cuatro dispositivos activos.');
       }
@@ -832,6 +884,15 @@ export const joinWorkshopByCode = callable<JoinWorkshopInput, JoinWorkshopOutput
       const previousTeamSnapshot = previousTeamRef ? await transaction.get(previousTeamRef) : null;
       const team = isTeam(existingTeam)
         && previousTeamSnapshot?.data()?.activeParticipantId === auth.uid ? existingTeam : null;
+      if (recycledPreviousSessionRef) {
+        transaction.update(recycledPreviousSessionRef, {
+          status: 'released',
+          deviceSlot: FieldValue.delete(),
+          expiresAt: Timestamp.fromMillis(nowMs),
+          releasedAt: FieldValue.serverTimestamp(),
+          releaseReason: 'stale-unassigned-slot-recycled',
+        });
+      }
       transaction.set(slotRefs[reusableSlotIndex], {
         participantId: auth.uid,
         participantHash: hashIdentifier(auth.uid),
@@ -1197,6 +1258,7 @@ export const requestWorkshopTransition = callable<
         receivedAcks: 0,
         requestedAt: FieldValue.serverTimestamp(),
         deadline: Timestamp.fromMillis(expiresAt),
+        requestedByUid: auth.uid,
         requestedByHash: hashIdentifier(auth.uid),
         ...(commitsImmediately ? {
           committedAt: FieldValue.serverTimestamp(),
@@ -1251,8 +1313,10 @@ export const requestWorkshopTransition = callable<
     createAuditEvent(transaction, workshopRef, auth.uid, 'workshop.transitionRequested', {
       transitionId,
       kind,
+      previousPhase: currentPhase,
       targetPhase: isPhase(targetPhase) ? targetPhase : null,
       requiredTeams: requiredTeams.join(','),
+      requestedByUid: auth.uid,
     });
     if (commitsImmediately) {
       createAuditEvent(
@@ -1263,8 +1327,10 @@ export const requestWorkshopTransition = callable<
         {
           transitionId,
           kind,
+          previousPhase: currentPhase,
           targetPhase: isPhase(targetPhase) ? targetPhase : null,
           override: false,
+          requestedByUid: auth.uid,
           requestedByHash: hashIdentifier(auth.uid),
         },
       );
@@ -1318,26 +1384,50 @@ export const acknowledgeWorkshopTransition = callable<
       return commandSnapshot.data()?.result as AckWorkshopTransitionOutput;
     }
     const transition = workshop?.transition;
+    const requiredTeams = Array.isArray(transition?.requiredTeams)
+      ? transition.requiredTeams.filter(isTeam)
+      : [];
+    if (workshopSnapshot.exists
+      && transition?.id === transitionId
+      && transition.state === 'committed') {
+      const result: AckWorkshopTransitionOutput = {
+        workshopId,
+        transitionId,
+        state: 'committed',
+        requiredAcks: requiredTeams.length,
+        receivedAcks: requiredTeams.length,
+      };
+      transaction.create(commandRef, {
+        operation: 'acknowledgeWorkshopTransition',
+        result,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      return result;
+    }
     if (!workshopSnapshot.exists || workshop?.status !== 'active'
       || transition?.id !== transitionId || transition.state !== 'requested') {
       throw new HttpsError('failed-precondition', 'La transicion ya no esta pendiente.');
+    }
+    const currentAcks = Array.isArray(transition.acknowledgedTeams)
+      ? transition.acknowledgedTeams.filter(isTeam)
+      : [];
+    if (currentAcks.includes(rawTeam)) {
+      return {
+        workshopId,
+        transitionId,
+        state: 'requested',
+        requiredAcks: requiredTeams.length,
+        receivedAcks: currentAcks.length,
+      };
     }
     const deadline = transition.deadline;
     if (!(deadline instanceof Timestamp) || deadline.toMillis() <= Date.now()) {
       throw new HttpsError('deadline-exceeded', 'La transicion ha expirado.');
     }
-    const requiredTeams = Array.isArray(transition.requiredTeams)
-      ? transition.requiredTeams.filter(isTeam)
-      : [];
     if (!requiredTeams.includes(rawTeam)) {
       throw new HttpsError('failed-precondition', 'Este equipo no participa en la transicion.');
     }
-    const currentAcks = Array.isArray(transition.acknowledgedTeams)
-      ? transition.acknowledgedTeams.filter(isTeam)
-      : [];
-    const acknowledgedTeams = currentAcks.includes(rawTeam)
-      ? currentAcks
-      : [...currentAcks, rawTeam];
+    const acknowledgedTeams = [...currentAcks, rawTeam];
     const teamUpdatedAt = teamSnapshot.data()?.updatedAt;
     const persistedRevision = typeof teamSnapshot.data()?.revision === 'number'
       ? teamSnapshot.data()?.revision
@@ -1403,8 +1493,14 @@ export const acknowledgeWorkshopTransition = callable<
       createAuditEvent(transaction, workshopRef, 'system:auto-transition', 'workshop.transitionCommitted', {
         transitionId,
         kind,
+        previousPhase: typeof workshop.currentPhase === 'string'
+          ? workshop.currentPhase
+          : null,
         targetPhase,
         override: false,
+        requestedByUid: typeof transition.requestedByUid === 'string'
+          ? transition.requestedByUid
+          : null,
         requestedByHash: typeof transition.requestedByHash === 'string'
           ? transition.requestedByHash
           : null,
@@ -1480,12 +1576,70 @@ export const commitWorkshopTransition = callable<
       ? transition.acknowledgedTeams.filter(isTeam)
       : [];
     const missingTeams = requiredTeams.filter((team) => !acknowledgedTeams.includes(team));
+    let staleDroppedTeams: Team[] = [];
     if (missingTeams.length > 0 && !overrideReason) {
-      throw new HttpsError(
-        'failed-precondition',
-        'Faltan equipos por guardar. Solo puedes forzar con un motivo auditado.',
+      const missingTeamSnapshots = await Promise.all(
+        missingTeams.map((team) => transaction.get(workshopRef.collection('teams').doc(team))),
       );
+      const teamLeases: TransitionTeamLease[] = missingTeamSnapshots.map((teamSnapshot, index) => {
+        const activeParticipantId = teamSnapshot.data()?.activeParticipantId;
+        const activeDeviceExpiresAt = teamSnapshot.data()?.activeDeviceExpiresAt;
+        return {
+          team: missingTeams[index],
+          exists: teamSnapshot.exists,
+          activeParticipantId: typeof activeParticipantId === 'string'
+            ? activeParticipantId
+            : null,
+          activeDeviceExpiresAtMs: activeDeviceExpiresAt instanceof Timestamp
+            ? activeDeviceExpiresAt.toMillis()
+            : null,
+        };
+      });
+      const activeParticipantIds = Array.from(new Set(
+        teamLeases
+          .map((lease) => lease.activeParticipantId)
+          .filter((participantId): participantId is string => (
+            typeof participantId === 'string' && participantId.length > 0
+          )),
+      ));
+      const activeSessionSnapshots = await Promise.all(
+        activeParticipantIds.map((participantId) => transaction.get(
+          workshopRef.collection('participantSessions').doc(participantId),
+        )),
+      );
+      const sessions: TransitionParticipantSession[] = activeSessionSnapshots
+        .filter((snapshot) => snapshot.exists)
+        .map((snapshot) => {
+          const expiration = snapshot.data()?.expiresAt;
+          const lastSeenAt = snapshot.data()?.lastSeenAt;
+          return {
+            id: snapshot.id,
+            status: snapshot.data()?.status,
+            team: snapshot.data()?.team,
+            expiresAtMs: expiration instanceof Timestamp ? expiration.toMillis() : null,
+            lastSeenAtMs: lastSeenAt instanceof Timestamp ? lastSeenAt.toMillis() : null,
+          };
+        });
+      const requestedAt = transition.requestedAt;
+      const deadline = transition.deadline;
+      const pendingEvaluation = filterStillPresentPendingTeams({
+        requiredTeams,
+        acknowledgedTeams,
+        sessions,
+        teamLeases,
+        transitionRequestedAtMs: requestedAt instanceof Timestamp ? requestedAt.toMillis() : null,
+        deadlineMs: deadline instanceof Timestamp ? deadline.toMillis() : null,
+        nowMs: Date.now(),
+      });
+      if (pendingEvaluation.stillPresentMissingTeams.length > 0) {
+        throw new HttpsError(
+          'failed-precondition',
+          'Faltan equipos por guardar. Solo puedes forzar con un motivo auditado.',
+        );
+      }
+      staleDroppedTeams = pendingEvaluation.staleDroppedTeams;
     }
+    const isOverride = missingTeams.length > 0 && overrideReason !== null;
     const kind = transition.kind === 'complete' ? 'complete' : 'phase';
     const targetPhase = isPhase(transition.targetPhase) ? transition.targetPhase : null;
     const update: Record<string, unknown> = {
@@ -1494,11 +1648,12 @@ export const commitWorkshopTransition = callable<
         state: 'committed' satisfies WorkshopTransitionState,
         committedAt: FieldValue.serverTimestamp(),
         committedByHash: hashIdentifier(auth.uid),
-        override: missingTeams.length > 0 ? {
+        override: isOverride ? {
           reason: overrideReason,
           pendingTeams: missingTeams,
           at: FieldValue.serverTimestamp(),
         } : null,
+        ...(staleDroppedTeams.length > 0 ? { staleDroppedTeams } : {}),
       },
       pendingTransitionId: FieldValue.delete(),
       transitionState: 'committed',
@@ -1535,10 +1690,17 @@ export const commitWorkshopTransition = callable<
     createAuditEvent(transaction, workshopRef, auth.uid, 'workshop.transitionCommitted', {
       transitionId,
       kind,
+      previousPhase: typeof workshop.currentPhase === 'string'
+        ? workshop.currentPhase
+        : null,
       targetPhase,
-      override: missingTeams.length > 0,
-      overrideReason,
-      pendingTeams: missingTeams.join(','),
+      override: isOverride,
+      overrideReason: isOverride ? overrideReason : null,
+      pendingTeams: isOverride ? missingTeams.join(',') : '',
+      staleDroppedTeams: staleDroppedTeams.join(','),
+      requestedByUid: typeof transition.requestedByUid === 'string'
+        ? transition.requestedByUid
+        : null,
     });
     return result;
   });

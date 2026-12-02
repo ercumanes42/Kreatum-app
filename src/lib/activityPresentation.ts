@@ -52,6 +52,9 @@ const STATE_KEY_LABELS: Readonly<Record<string, string>> = {
   role: 'Rol',
   ownerCount: 'Propietarios',
   workshopAllowance: 'Partidas contratadas',
+  phase: 'Fase',
+  reportStatus: 'Estado del informe',
+  sublimarDefenseUnlocked: 'Defensa desbloqueada',
 };
 
 const STATE_VALUE_LABELS: Readonly<Record<string, string>> = {
@@ -61,9 +64,14 @@ const STATE_VALUE_LABELS: Readonly<Record<string, string>> = {
   completed: 'Finalizada',
   deliveryFailed: 'Error de entrega',
   disabled: 'Desactivada',
+  draft: 'Borrador',
   facilitator: 'Facilitador',
+  failed: 'Con error',
   owner: 'Propietario',
   pending: 'Pendiente',
+  pendingDeletion: 'En papelera',
+  published: 'Publicado',
+  suspended: 'Suspendida',
 };
 
 export const normalizeAuditAction = (action: string) => action.replace(/_{2,}/g, '_');
@@ -99,12 +107,20 @@ export const auditTargetContextLabel = (targetType: AuditEventSummary['targetTyp
   report: 'Informe registrado',
 })[targetType];
 
+const formatAuditStateValue = (value: string | number | boolean | null) => {
+  if (value === null) return '—';
+  if (typeof value === 'boolean') return value ? 'Sí' : 'No';
+  if (typeof value === 'string') return STATE_VALUE_LABELS[value] ?? (value || '—');
+  return String(value);
+};
+
 export const formatAuditState = (state: AuditEventSummary['previousState']) => {
   if (!state) return '—';
-  return Object.entries(state).map(([key, value]) => {
+  const entries = Object.entries(state);
+  if (entries.length === 0) return '—';
+  return entries.map(([key, value]) => {
     const keyLabel = STATE_KEY_LABELS[key] ?? key;
-    const valueLabel = typeof value === 'string' ? (STATE_VALUE_LABELS[value] ?? value) : String(value);
-    return keyLabel + ': ' + valueLabel;
+    return `${keyLabel}: ${formatAuditStateValue(value)}`;
   }).join(' · ');
 };
 

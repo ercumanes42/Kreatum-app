@@ -93,6 +93,51 @@ test('audit backfill is tenant-safe, dry-run first, idempotent and verifiable', 
       metadata: { from: 'Diluir', to: 'Conjugar' },
       createdAt: Timestamp.fromMillis(createdAt.toMillis() + 2),
     }),
+    db.doc(`workshops/${workshopA}/auditEvents/transition-phase`).set({
+      action: 'workshop.transitionCommitted',
+      actorId: 'system:auto-transition',
+      metadata: {
+        kind: 'phase',
+        previousPhase: 'Conjugar',
+        targetPhase: 'Sublimar',
+        requestedByUid: actorUid,
+      },
+      createdAt: Timestamp.fromMillis(createdAt.toMillis() + 3),
+    }),
+    db.doc(`workshops/${workshopA}/auditEvents/transition-complete`).set({
+      action: 'workshop.transitionCommitted',
+      actorId: 'system:auto-transition',
+      metadata: {
+        kind: 'complete',
+        override: false,
+        staleDroppedTeams: ['Tierra', 'Aire'],
+      },
+      createdAt: Timestamp.fromMillis(createdAt.toMillis() + 4),
+    }),
+    db.doc(`workshops/${workshopA}/auditEvents/transition-cancelled`).set({
+      action: 'workshop.transitionCancelled',
+      actorId: 'system:transition-timeout',
+      metadata: { reason: 'Tiempo agotado' },
+      createdAt: Timestamp.fromMillis(createdAt.toMillis() + 5),
+    }),
+    db.doc(`workshops/${workshopA}/auditEvents/control-updated`).set({
+      action: 'workshop.controlUpdated',
+      actorId: actorUid,
+      metadata: { sublimarDefenseUnlocked: true },
+      createdAt: Timestamp.fromMillis(createdAt.toMillis() + 6),
+    }),
+    db.doc(`workshops/${workshopA}/auditEvents/report-artifacts`).set({
+      action: 'report.artifacts_generated',
+      actorId: actorUid,
+      metadata: { reportId: 'report-1' },
+      createdAt: Timestamp.fromMillis(createdAt.toMillis() + 7),
+    }),
+    db.doc(`workshops/${workshopA}/auditEvents/report-editorial`).set({
+      action: 'report.editorial_updated',
+      actorId: actorUid,
+      metadata: { reportId: 'report-1' },
+      createdAt: Timestamp.fromMillis(createdAt.toMillis() + 8),
+    }),
     db.doc(`workshops/${workshopB}/auditEvents/created`).set({
       action: 'workshop.created', actorId: actorUid, metadata: {}, createdAt,
     }),
@@ -100,7 +145,7 @@ test('audit backfill is tenant-safe, dry-run first, idempotent and verifiable', 
 
   const dryRun = runBackfill();
   assert.match(dryRun.stdout, /"mode": "dry-run"/);
-  assert.match(dryRun.stdout, /"missingEvents": 4/);
+  assert.match(dryRun.stdout, /"missingEvents": 10/);
   assert.match(dryRun.stdout, /"ignoredEvents": 1/);
   assert.doesNotMatch(dryRun.stdout, /persona-a|persona-b|Persona Empresa/i);
   assert.equal((await db.doc(destinationPath(organizationA, workshopA, 'created')).get()).exists, false);
@@ -110,7 +155,7 @@ test('audit backfill is tenant-safe, dry-run first, idempotent and verifiable', 
   const scopedApply = runBackfill([
     '--apply', '--confirm-project', projectId, '--organization', organizationA,
   ]);
-  assert.match(scopedApply.stdout, /"eventsCreated": 3/);
+  assert.match(scopedApply.stdout, /"eventsCreated": 9/);
   assert.equal((await db.doc(destinationPath(organizationB, workshopB, 'created')).get()).exists, false);
   const scopedVerify = runBackfill(['--verify', '--organization', organizationA]);
   assert.match(scopedVerify.stdout, /"verified": true/);
@@ -118,10 +163,28 @@ test('audit backfill is tenant-safe, dry-run first, idempotent and verifiable', 
   const remainingApply = runBackfill(['--apply', '--confirm-project', projectId]);
   assert.match(remainingApply.stdout, /"eventsCreated": 1/);
 
-  const [indexedA, indexedB, indexedSystem, allA, allB] = await Promise.all([
+  const [
+    indexedA,
+    indexedB,
+    indexedSystem,
+    indexedTransitionPhase,
+    indexedTransitionComplete,
+    indexedTransitionCancelled,
+    indexedControlUpdated,
+    indexedReportArtifacts,
+    indexedReportEditorial,
+    allA,
+    allB,
+  ] = await Promise.all([
     db.doc(destinationPath(organizationA, workshopA, 'created')).get(),
     db.doc(destinationPath(organizationB, workshopB, 'created')).get(),
     db.doc(destinationPath(organizationA, workshopA, 'system-transition')).get(),
+    db.doc(destinationPath(organizationA, workshopA, 'transition-phase')).get(),
+    db.doc(destinationPath(organizationA, workshopA, 'transition-complete')).get(),
+    db.doc(destinationPath(organizationA, workshopA, 'transition-cancelled')).get(),
+    db.doc(destinationPath(organizationA, workshopA, 'control-updated')).get(),
+    db.doc(destinationPath(organizationA, workshopA, 'report-artifacts')).get(),
+    db.doc(destinationPath(organizationA, workshopA, 'report-editorial')).get(),
     db.collection(`organizations/${organizationA}/auditEvents`).get(),
     db.collection(`organizations/${organizationB}/auditEvents`).get(),
   ]);
@@ -132,9 +195,29 @@ test('audit backfill is tenant-safe, dry-run first, idempotent and verifiable', 
   assert.equal(indexedB.data()?.actorEmail, 'persona-b@example.test');
   assert.equal(indexedB.data()?.source?.workshopId, workshopB);
   assert.equal(indexedSystem.data()?.actorId, 'system:auto-transition');
-  assert.equal(indexedSystem.data()?.actorName, '');
+  assert.equal(indexedSystem.data()?.actorName, 'Sistema');
   assert.equal(indexedSystem.data()?.actorEmail, '');
-  assert.equal(allA.size, 3);
+  assert.equal(indexedTransitionPhase.data()?.actorName, 'Persona Empresa A');
+  assert.equal(indexedTransitionPhase.data()?.actorEmail, 'persona-a@example.test');
+  assert.deepEqual(indexedTransitionPhase.data()?.previousState, { phase: 'Conjugar' });
+  assert.deepEqual(indexedTransitionPhase.data()?.newState, { phase: 'Sublimar' });
+  assert.equal(indexedTransitionComplete.data()?.actorName, 'Sistema');
+  assert.deepEqual(indexedTransitionComplete.data()?.previousState, { status: 'active' });
+  assert.deepEqual(indexedTransitionComplete.data()?.newState, { status: 'completed' });
+  assert.equal(indexedTransitionComplete.data()?.reason, 'Equipos desconectados omitidos: Tierra, Aire');
+  assert.equal(indexedTransitionCancelled.data()?.actorName, 'Sistema');
+  assert.deepEqual(indexedTransitionCancelled.data()?.previousState, { status: 'active' });
+  assert.deepEqual(indexedTransitionCancelled.data()?.newState, { status: 'active' });
+  assert.equal(indexedTransitionCancelled.data()?.reason, 'Tiempo agotado');
+  assert.deepEqual(indexedControlUpdated.data()?.previousState, null);
+  assert.deepEqual(indexedControlUpdated.data()?.newState, { sublimarDefenseUnlocked: true });
+  assert.equal(indexedReportArtifacts.data()?.targetType, 'report');
+  assert.equal(indexedReportArtifacts.data()?.targetId, 'report-1');
+  assert.deepEqual(indexedReportArtifacts.data()?.newState, { reportStatus: 'draft' });
+  assert.equal(indexedReportEditorial.data()?.targetType, 'report');
+  assert.deepEqual(indexedReportEditorial.data()?.previousState, { reportStatus: 'draft' });
+  assert.deepEqual(indexedReportEditorial.data()?.newState, { reportStatus: 'draft' });
+  assert.equal(allA.size, 9);
   assert.equal(allB.size, 1);
 
   const repeated = runBackfill(['--apply', '--confirm-project', projectId]);

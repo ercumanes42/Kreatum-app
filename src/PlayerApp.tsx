@@ -20,6 +20,18 @@ import { createIdempotencyKey, workshopApi } from './lib/workshopApi';
 import { reportClientError } from './lib/clientLogger';
 import { getWorkshopTransitionProgress } from './lib/workshopTransition';
 
+const TERMINAL_TRANSITION_ACK_ERROR_CODES = new Set([
+  'failed-precondition',
+  'deadline-exceeded',
+  'permission-denied',
+  'not-found',
+]);
+
+const normalizeFirebaseErrorCode = (error: unknown): string => {
+  if (!error || typeof error !== 'object' || !('code' in error)) return '';
+  return String(error.code).replace(/^functions\//, '');
+};
+
 function TeamIcon({ team, className }: { team: Team | null; className?: string }) {
   if (team) {
     return (
@@ -74,14 +86,19 @@ export default function PlayerApp() {
   const [isReconnectBlocked, setIsReconnectBlocked] = useState(false);
   const [sessionClock, setSessionClock] = useState(() => Date.now());
   const acknowledgedTransitionRef = useRef<string | null>(null);
+  const inFlightAckTransitionIdRef = useRef<string | null>(null);
+  const ackIdempotencyKeyRef = useRef<{ transitionId: string; key: string } | null>(null);
   const participantSessionRef = useRef(participantSession);
-  const transition = gameId ? globalState.transition : null;
+  const transition = gameId ? (globalState.transition ?? null) : null;
+  const transitionId = transition?.id ?? '';
+  const transitionState = transition?.state ?? '';
+  const transitionDeadline = transition?.expiresAt ?? 0;
   const transitionProgress = getWorkshopTransitionProgress(
-    transition?.state === 'requested' ? transition : null,
+    transition && transitionState === 'requested' ? transition : null,
     sessionClock,
   );
-  const transitionBlocking = transition?.state === 'requested' && !transitionProgress.expired;
-  const transitionNotice = transition?.state === 'requested'
+  const transitionBlocking = Boolean(transition && transitionState === 'requested' && !transitionProgress.expired);
+  const transitionNotice = transitionState === 'requested'
     ? transitionProgress.expired
       ? 'La espera de cambio terminó. Tus datos guardados se conservan y puedes seguir trabajando mientras el facilitador reintenta.'
       : transitionError
@@ -92,18 +109,17 @@ export default function PlayerApp() {
   }, [participantSession]);
 
   useEffect(() => {
-    if (transition?.state !== 'requested') return undefined;
+    if (transitionState !== 'requested') return undefined;
 
-    const expiresAt = transition.expiresAt;
-    const remainingMs = Number.isFinite(expiresAt) && expiresAt > 0
-      ? Math.max(0, expiresAt - Date.now())
+    const remainingMs = Number.isFinite(transitionDeadline) && transitionDeadline > 0
+      ? Math.max(0, transitionDeadline - Date.now())
       : 0;
     const timeoutId = window.setTimeout(
       () => setSessionClock(Date.now()),
       Math.min(remainingMs + 25, 2_147_483_647),
     );
     return () => window.clearTimeout(timeoutId);
-  }, [transition?.expiresAt, transition?.id, transition?.state]);
+  }, [transitionDeadline, transitionId, transitionState]);
 
   // Ref to hold the latest leaveGame function so the timeout always uses the current one
   // without causing the useEffect to re-run (leaveGame is not memoized in GameContext).
@@ -260,67 +276,144 @@ export default function PlayerApp() {
   ]);
 
   useEffect(() => {
-    if (!isV2DataModel || !gameId || !team || isAlchemist || !transitionBlocking || transition?.state !== 'requested' || !transition.id) return;
+    if (
+      !isV2DataModel
+      || !gameId
+      || !team
+      || isAlchemist
+      || !transitionBlocking
+      || transitionState !== 'requested'
+      || !transitionId
+    ) return undefined;
 
-    const requestedTransition = transition;
-    const transitionHasExpired = () => getWorkshopTransitionProgress(
-      requestedTransition,
-      Date.now(),
-    ).expired;
+    const transitionHasExpired = () => (
+      !Number.isFinite(transitionDeadline)
+      || transitionDeadline <= 0
+      || transitionDeadline <= Date.now()
+    );
 
-    if (participantSession?.transitionAckId === requestedTransition.id || acknowledgedTransitionRef.current === requestedTransition.id) {
-      acknowledgedTransitionRef.current = requestedTransition.id;
-      return;
+    if (
+      participantSession?.transitionAckId === transitionId
+      || acknowledgedTransitionRef.current === transitionId
+    ) {
+      acknowledgedTransitionRef.current = transitionId;
+      return undefined;
     }
-    const ackIdempotencyKey = createIdempotencyKey('acknowledgeWorkshopTransition');
+
+    if (ackIdempotencyKeyRef.current?.transitionId !== transitionId) {
+      ackIdempotencyKeyRef.current = {
+        transitionId,
+        key: createIdempotencyKey('acknowledgeWorkshopTransition'),
+      };
+    }
+    const ackIdempotencyKey = ackIdempotencyKeyRef.current.key;
 
     let cancelled = false;
     let retryTimer: number | null = null;
     let retryDelay = 1_000;
 
     const scheduleRetry = () => {
-      if (cancelled || transitionHasExpired()) return;
+      if (
+        cancelled
+        || acknowledgedTransitionRef.current === transitionId
+        || transitionHasExpired()
+      ) return;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       retryTimer = window.setTimeout(() => void flushAndAcknowledge(), retryDelay);
       retryDelay = Math.min(retryDelay * 2, 8_000);
     };
 
     const flushAndAcknowledge = async () => {
-      if (cancelled || transitionHasExpired()) return;
-      setTransitionError('');
-      const saved = await flushTeamChanges();
-      if (!saved || cancelled) {
-        if (!cancelled) {
-          setTransitionError(navigator.onLine
-            ? 'No se puede avanzar hasta confirmar el guardado. Reintentando…'
-            : 'Sin conexión. Reintentaremos al recuperar la red.');
-          scheduleRetry();
-        }
-        return;
-      }
-      if (transitionHasExpired()) return;
+      if (
+        cancelled
+        || acknowledgedTransitionRef.current === transitionId
+        || inFlightAckTransitionIdRef.current === transitionId
+        || transitionHasExpired()
+      ) return;
+
+      inFlightAckTransitionIdRef.current = transitionId;
+      let shouldRetry = false;
       try {
+        setTransitionError('');
+        const saved = await flushTeamChanges();
+        if (!saved || cancelled) {
+          if (!cancelled) {
+            setTransitionError(navigator.onLine
+              ? 'No se puede avanzar hasta confirmar el guardado. Reintentando…'
+              : 'Sin conexión. Reintentaremos al recuperar la red.');
+            shouldRetry = true;
+          }
+          return;
+        }
+        if (transitionHasExpired() || acknowledgedTransitionRef.current === transitionId) return;
         await workshopApi.acknowledgeWorkshopTransition({
           workshopId: gameId,
-          transitionId: requestedTransition.id,
+          transitionId,
           idempotencyKey: ackIdempotencyKey,
         });
-        if (!cancelled) acknowledgedTransitionRef.current = requestedTransition.id;
+        acknowledgedTransitionRef.current = transitionId;
+        if (!cancelled) setTransitionError('');
       } catch (ackError) {
         reportClientError('Workshop transition acknowledgement failed', ackError);
+        const normalizedCode = normalizeFirebaseErrorCode(ackError);
+        if (TERMINAL_TRANSITION_ACK_ERROR_CODES.has(normalizedCode)) {
+          acknowledgedTransitionRef.current = transitionId;
+          if (!cancelled) {
+            setTransitionError('');
+            if (normalizedCode === 'deadline-exceeded') {
+              setSessionClock(Date.now());
+            } else {
+              void refreshGlobalState();
+            }
+          }
+          return;
+        }
         if (!cancelled && !transitionHasExpired()) {
           setTransitionError('Guardado confirmado, pero falta validar el cambio. Reintentando…');
-          scheduleRetry();
+          shouldRetry = true;
+        }
+      } finally {
+        if (inFlightAckTransitionIdRef.current === transitionId) {
+          inFlightAckTransitionIdRef.current = null;
         }
       }
+      if (shouldRetry) scheduleRetry();
     };
 
+    const handleOnline = () => {
+      if (
+        cancelled
+        || acknowledgedTransitionRef.current === transitionId
+        || inFlightAckTransitionIdRef.current === transitionId
+        || transitionHasExpired()
+      ) return;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      retryDelay = 1_000;
+      void flushAndAcknowledge();
+    };
+
+    window.addEventListener('online', handleOnline);
     void flushAndAcknowledge();
     return () => {
       cancelled = true;
+      window.removeEventListener('online', handleOnline);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [flushTeamChanges, gameId, isAlchemist, participantSession?.transitionAckId, team, transition, transitionBlocking]);
+  }, [
+    flushTeamChanges,
+    gameId,
+    isAlchemist,
+    participantSession?.transitionAckId,
+    refreshGlobalState,
+    team,
+    transitionBlocking,
+    transitionDeadline,
+    transitionId,
+    transitionState,
+  ]);
 
   const reconnectSession = async () => {
     if (isReconnectingSession) return;
@@ -589,7 +682,7 @@ export default function PlayerApp() {
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-10 md:py-12 relative z-10">
-        {transitionBlocking && (
+        {transitionBlocking && transition && (
           <div className="mb-5 rounded-2xl border border-kreatum-purple/20 bg-kreatum-purple/10 p-4 text-center" role="status" aria-live="polite">
             <p className="font-bold text-kreatum-purple">Preparando cambio seguro</p>
             <p className="mt-1 text-sm text-kreatum-gray/70 dark:text-white/65">
